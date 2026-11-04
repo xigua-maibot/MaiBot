@@ -786,6 +786,8 @@ async def get_models_by_url(
     auth_query_name: str = Query("api_key", description="Query 鉴权参数名"),
 ):
     """通过 URL 直接获取模型列表。"""
+    # 允许回环/私网目标，便于在新建厂商时对接 Ollama、LM Studio 等本地或内网模型服务；
+    # 链路本地、组播、保留地址等危险目标仍由 validate_public_url 拦截。
     models = await _fetch_models_from_provider(
         base_url=base_url,
         api_key=api_key,
@@ -796,6 +798,7 @@ async def get_models_by_url(
         auth_header_name=auth_header_name,
         auth_header_prefix=auth_header_prefix,
         auth_query_name=auth_query_name,
+        allow_configured_private_network=True,
     )
 
     return {
@@ -919,11 +922,12 @@ async def test_provider_connection(
     api_key: Optional[str] = Query(None, description="API Key（可选，用于验证 Key 有效性）"),
     client_type: str = Query("openai", description="客户端类型 (openai | openai_responses | gemini)"),
 ):
-    """测试任意厂商地址；该入口只允许访问公网目标。"""
+    """测试任意厂商地址；允许回环/私网目标以支持本地模型服务，危险地址仍被拦截。"""
     return await _test_provider_connection(
         base_url=base_url,
         api_key=api_key,
         client_type=client_type,
+        allow_configured_private_network=True,
     )
 
 

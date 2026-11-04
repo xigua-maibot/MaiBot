@@ -7,6 +7,7 @@ export interface APIProvider {
   name: string
   base_url: string
   api_key: string
+  api_keys?: string[]
   client_type: string
   default_headers?: Record<string, string>
   max_retry?: number | null

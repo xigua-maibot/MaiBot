@@ -1197,6 +1197,38 @@ export function useModelConfig() {
     [editingModel]
   )
 
+  // 批量添加模型（如一键导入厂商的全部可用模型），返回实际新增数量。
+  const addModelsBulk = useCallback(
+    (modelsToAdd: ModelInfo[]): number => {
+      if (modelsToAdd.length === 0) return 0
+
+      // 名称全局去重：重名时追加序号，避免自动保存时同名模型互相覆盖。
+      const usedNames = new Set(models.map((model) => model.name.toLowerCase()))
+      const added: ModelInfo[] = []
+      for (const item of modelsToAdd) {
+        let name = item.name
+        let suffix = 2
+        while (usedNames.has(name.toLowerCase())) {
+          name = `${item.name} (${suffix})`
+          suffix += 1
+        }
+        usedNames.add(name.toLowerCase())
+        added.push(serializeModel({ ...item, name }))
+      }
+
+      const newModels = [...models, ...added]
+      setModels(newModels)
+      setModelNames(newModels.map((model) => model.name))
+      checkTaskConfigIssues(taskConfig, newModels)
+      toast({
+        title: '批量添加成功',
+        description: `已添加 ${added.length} 个模型，配置将自动保存`,
+      })
+      return added.length
+    },
+    [checkTaskConfigIssues, models, taskConfig, toast]
+  )
+
   // 打开删除确认对话框
   const openDeleteDialog = useCallback((index: number) => {
     setDeletingIndex(index)
@@ -1568,6 +1600,7 @@ export function useModelConfig() {
     openEditDialog,
     handleSaveEdit,
     handleEditDialogClose,
+    addModelsBulk,
     deleteDialogOpen,
     setDeleteDialogOpen,
     deletingIndex,

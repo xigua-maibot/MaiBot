@@ -1,4 +1,4 @@
-import { type CSSProperties, type MouseEvent, type UIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, type MouseEvent, type UIEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useRouterState } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
@@ -59,6 +59,7 @@ import {
   GraduationCap,
   History,
   Info,
+  ListPlus,
   Loader2,
   Pencil,
   Plus,
@@ -84,6 +85,7 @@ import { RestartOverlay } from '@/components/restart-overlay'
 import { RestartProvider, useRestart } from '@/lib/restart-context'
 import { ExtraParamsDialog } from '@/components/ui/extra-params-dialog'
 import { TaskConfigCard, ModelTable, ModelCardList } from './model/components'
+import { BulkAddModelsDialog } from './model/components/BulkAddModelsDialog'
 import type { ModelCreationType } from './model/components/AddModelMenu'
 import { EmbeddingBuildProgress } from './model/components/EmbeddingBuildProgress'
 import { TaskRuntimeSummary } from './model/components/TaskRuntimeSummary'
@@ -224,6 +226,8 @@ function ModelConfigPageContent() {
   // 核心领域 hook：models / apiProviders / model_task_config 三份草稿及其全部编排
   const mc = useModelConfig()
   const [webSearchEditor, setWebSearchEditor] = useState<{ name: string | null } | null>(null)
+  // 一键添加厂商全部模型的批量对话框
+  const [bulkAddDialogOpen, setBulkAddDialogOpen] = useState(false)
   const {
     // 草稿态
     models,
@@ -259,6 +263,7 @@ function ModelConfigPageContent() {
     setFormErrors,
     handleSaveEdit,
     handleEditDialogClose,
+    addModelsBulk,
     deleteDialogOpen,
     setDeleteDialogOpen,
     deletingIndex,
@@ -506,6 +511,42 @@ function ModelConfigPageContent() {
   const selectedProviderConfig = editingModel?.api_provider
     ? getProviderConfig(editingModel.api_provider)
     : undefined
+
+  // 一键添加当前厂商的全部可用模型：跳过已添加的标识符，批量写入模型列表后走自动保存。
+  const handleAddAllFetchedModels = useCallback(() => {
+    if (!editingModel?.api_provider || availableModels.length === 0) return
+    const providerName = editingModel.api_provider
+    const modelType = editingModel.model_type ?? 'llm'
+    const existingIdentifiers = new Set(
+      models
+        .filter((model) => model.api_provider === providerName)
+        .map((model) => model.model_identifier.toLowerCase())
+    )
+    const toAdd: ModelInfo[] = availableModels
+      .filter((item) => !existingIdentifiers.has(item.id.toLowerCase()))
+      .map((item) => ({
+        model_identifier: item.id,
+        model_type: modelType,
+        name: item.id,
+        api_provider: providerName,
+        price_in: 0,
+        price_out: 0,
+        cache_price_in: 0,
+        price_periods: [],
+        temperature: null,
+        send_temperature: true,
+        max_tokens: null,
+        visual: false,
+        force_stream_mode: false,
+        extra_params: {},
+      }))
+    const addedCount = addModelsBulk(toAdd)
+    if (addedCount > 0) {
+      setModelComboboxOpen(false)
+      setEditDialogOpen(false)
+    }
+  }, [addModelsBulk, availableModels, editingModel, models, setEditDialogOpen])
+
   const selectedClientType = selectedProviderConfig?.client_type
   const modelExtraParams = editingModel?.extra_params || {}
   const editingModelType = editingModel?.model_type
@@ -587,8 +628,47 @@ function ModelConfigPageContent() {
   }
 
   const openAddModelDialog = (type: ModelCreationType) => {
+    // 一键添加走独立对话框：选供应商 → 拉取模型列表 → 批量写入
+    if (type === 'bulk') {
+      setBulkAddDialogOpen(true)
+      return
+    }
     openEditDialog(null, null, modelProviderFilter || undefined, type)
   }
+
+  // 批量添加确认：跳过该供应商下已存在的模型标识符后整批写入
+  const handleBulkAddModels = useCallback(
+    (providerName: string, modelType: ModelInfo['model_type'], items: { id: string }[]) => {
+      const existingIdentifiers = new Set(
+        models
+          .filter((model) => model.api_provider === providerName)
+          .map((model) => model.model_identifier.toLowerCase())
+      )
+      const toAdd: ModelInfo[] = items
+        .filter((item) => !existingIdentifiers.has(item.id.toLowerCase()))
+        .map((item) => ({
+          model_identifier: item.id,
+          model_type: modelType,
+          name: item.id,
+          api_provider: providerName,
+          price_in: 0,
+          price_out: 0,
+          cache_price_in: 0,
+          price_periods: [],
+          temperature: null,
+          send_temperature: true,
+          max_tokens: null,
+          visual: false,
+          force_stream_mode: false,
+          extra_params: {},
+        }))
+      const addedCount = mc.addModelsBulk(toAdd)
+      if (addedCount > 0) {
+        setBulkAddDialogOpen(false)
+      }
+    },
+    [mc, models]
+  )
 
   const openProviderDialog = (provider: APIProvider | null, index: number | null) => {
     openProviderDialogBase(provider, index)
@@ -1396,6 +1476,15 @@ function ModelConfigPageContent() {
         </DialogContent>
       </Dialog>
 
+      {/* 一键添加厂商全部模型 */}
+      <BulkAddModelsDialog
+        open={bulkAddDialogOpen}
+        onOpenChange={setBulkAddDialogOpen}
+        providers={apiProviders}
+        defaultProvider={modelProviderFilter || undefined}
+        onConfirm={handleBulkAddModels}
+      />
+
       <ProviderForm
         open={providerDialogOpen}
         onOpenChange={setProviderDialogOpen}
@@ -1675,6 +1764,20 @@ function ModelConfigPageContent() {
                             )}
                           </CommandEmpty>
                           <CommandGroup heading="可用模型">
+                            {/* 一键添加该厂商全部可用模型，自动跳过已添加的标识符 */}
+                            <CommandItem
+                              key="__add_all_models__"
+                              value="add-all-available-models"
+                              onSelect={handleAddAllFetchedModels}
+                            >
+                              <ListPlus className="h-4 w-4 shrink-0" />
+                              <div className="flex min-w-0 flex-1 flex-col">
+                                <span>全部添加</span>
+                                <span className="text-xs text-muted-foreground">
+                                  批量加入 {availableModels.length} 个模型（自动跳过已添加项）
+                                </span>
+                              </div>
+                            </CommandItem>
                             {availableModels.map((model) => (
                               <CommandItem
                                 key={model.id}
@@ -2535,6 +2638,7 @@ function ModelConfigPageContent() {
           items={[
             { label: '添加 LLM 模型', onSelect: () => openAddModelDialog('llm') },
             { label: '添加嵌入模型', onSelect: () => openAddModelDialog('embedding') },
+            { label: '一键添加厂商全部模型', onSelect: () => openAddModelDialog('bulk') },
             { label: '添加 LLM 模型提供商', onSelect: () => openProviderDialog(null, null) },
             { label: '添加联网搜索', onSelect: () => setWebSearchEditor({ name: null }) },
           ]}

@@ -488,8 +488,8 @@ def _run_graceful_shutdown(
 
 
 def raw_main():
-    # 利用 TZ 环境变量设定程序工作的时区
-    if platform.system().lower() != "windows":
+    # 利用 TZ 环境变量设定程序工作的时区（macOS 的 Python 未提供 time.tzset）
+    if platform.system().lower() != "windows" and hasattr(time, "tzset"):
         time.tzset()  # type: ignore
 
     # 打印开源提示（防止倒卖）

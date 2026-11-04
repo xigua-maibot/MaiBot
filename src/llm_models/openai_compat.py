@@ -76,6 +76,48 @@ def _build_auth_header_value(prefix: str, api_key: str) -> str:
     return f"{normalized_prefix} {api_key}"
 
 
+# 多 API Key 轮询计数器：按供应商名称记录上次使用的密钥序号。
+# 主循环与 WebUI 是两个事件循环，但同处一个进程共享模块级状态；
+# asyncio 单线程内读取-递增不会被打断，无需加锁。
+_api_key_rotation_counters: dict[str, int] = {}
+
+
+def get_provider_api_key_pool(api_provider: APIProvider) -> list[str]:
+    """合并 `api_key` 与 `api_keys`，按顺序去重去空，得到可用密钥池。
+
+    Args:
+        api_provider: API 提供商配置。
+
+    Returns:
+        list[str]: 去重后的可用密钥池；至少包含 `api_key`（若非空）。
+    """
+    pool: list[str] = []
+    for raw_key in (api_provider.api_key, *(api_provider.api_keys or [])):
+        key = (raw_key or "").strip()
+        if key and key not in pool:
+            pool.append(key)
+    return pool
+
+
+def pick_rotated_api_key(api_provider: APIProvider) -> str | None:
+    """按轮询（Round-Robin）选取本次请求使用的 API Key。
+
+    Args:
+        api_provider: API 提供商配置。
+
+    Returns:
+        str | None: 本次请求应使用的密钥；密钥池不足两个时返回 None，
+        表示无需在请求级别覆盖鉴权。
+    """
+    pool = get_provider_api_key_pool(api_provider)
+    if len(pool) <= 1:
+        return None
+    counter = _api_key_rotation_counters.get(api_provider.name, -1)
+    counter = (counter + 1) % len(pool)
+    _api_key_rotation_counters[api_provider.name] = counter
+    return pool[counter]
+
+
 def build_openai_compatible_client_config(api_provider: APIProvider) -> OpenAICompatibleClientConfig:
     """构建 OpenAI 兼容客户端配置。
 

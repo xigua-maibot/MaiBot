@@ -13,6 +13,7 @@ import { KeyValueEditor } from '@/components/ui/key-value-editor'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useToast } from '@/hooks/use-toast'
 import { AnimationContext } from '@/lib/animation-context'
@@ -542,6 +543,44 @@ export function ProviderForm({
                       {formErrors.api_key && (
                         <p id="api-key-error" role="alert" className="text-xs text-destructive">{formErrors.api_key}</p>
                       )}
+
+                      {/* 附加 API Key 池：与主 Key 合并去重后，每次请求按轮询方式轮流使用 */}
+                      <div className="grid gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Label htmlFor="api_keys">附加 API Key（轮询）</Label>
+                          <HelpTooltip
+                            content={
+                              <div className="space-y-2">
+                                <p className="font-medium">多 Key 轮询</p>
+                                <p>每行填写一个 API Key，请求会在主 Key 与这些 Key 之间轮流分发，用于分摊额度与限流压力。</p>
+                                <ul className="list-disc list-inside space-y-1 text-xs">
+                                  <li>留空表示只使用上面的主 API Key</li>
+                                  <li>重复的 Key 会自动去重</li>
+                                  <li>仅对 OpenAI 兼容接口生效</li>
+                                </ul>
+                              </div>
+                            }
+                            side="right"
+                            maxWidth="350px"
+                          />
+                        </div>
+                        <Textarea
+                          id="api_keys"
+                          value={(localProvider?.api_keys ?? []).join('\n')}
+                          onChange={(e) => {
+                            // 按行拆分，去掉行首尾空白与空行
+                            const keys = e.target.value
+                              .split('\n')
+                              .map((key) => key.trim())
+                              .filter((key, index, arr) => key.length > 0 || index === arr.length - 1)
+                            setLocalProvider((prev) =>
+                              prev ? { ...prev, api_keys: keys } : null
+                            )
+                          }}
+                          placeholder={'每行一个 API Key，留空则只使用主 Key'}
+                          className="min-h-[72px] font-mono text-xs"
+                        />
+                      </div>
                     </div>
 
                   </div>

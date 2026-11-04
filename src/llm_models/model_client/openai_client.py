@@ -33,7 +33,7 @@ from PIL import Image as PILImage
 
 from src.common.logger import get_logger
 from src.common.http_client import get_shared_ssl_context
-from src.config.model_configs import APIProvider, ReasoningParseMode, ToolArgumentParseMode
+from src.config.model_configs import APIProvider, OpenAICompatibleAuthType, ReasoningParseMode, ToolArgumentParseMode
 from src.llm_models.exceptions import (
     EmptyResponseException,
     InterruptedStreamOutput,
@@ -43,7 +43,11 @@ from src.llm_models.exceptions import (
     RespParseException,
 )
 from src.llm_models.openai_compat import (
+    OpenAICompatibleRequestOverrides,
+    _build_auth_header_value,
     build_openai_compatible_client_config,
+    get_provider_api_key_pool,
+    pick_rotated_api_key,
     split_openai_request_overrides,
     validate_image_embedding_transport,
 )
@@ -1452,6 +1456,18 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         # api_key 为空表示鉴权不交给 SDK（none/header/query 或自定义 Bearer 前缀）；
         # 此时若没有自定义 Authorization 头覆盖占位密钥，每次请求都要显式省略它
         self._omit_sdk_authorization = not client_config.api_key and _AUTHORIZATION_HEADER not in default_headers
+        # 多 API Key 轮询：按鉴权方式决定在请求头还是查询参数上覆盖本次请求的密钥。
+        # bearer/header 走请求头覆盖（与 build_openai_compatible_client_config 落点一致），
+        # query 走查询参数覆盖；none 或单密钥不做任何覆盖。
+        self._rotation_header_name: str | None = None
+        self._rotation_header_prefix: str = ""
+        self._rotation_query_name: str | None = None
+        if len(get_provider_api_key_pool(api_provider)) > 1:
+            if api_provider.auth_type == OpenAICompatibleAuthType.QUERY:
+                self._rotation_query_name = api_provider.auth_query_name
+            elif api_provider.auth_type in (OpenAICompatibleAuthType.BEARER, OpenAICompatibleAuthType.HEADER):
+                self._rotation_header_name = api_provider.auth_header_name
+                self._rotation_header_prefix = api_provider.auth_header_prefix
         self.client = AsyncOpenAI(
             http_client=DefaultAsyncHttpxClient(verify=get_shared_ssl_context()),
             api_key=client_config.api_key or _SDK_AUTH_PLACEHOLDER_API_KEY,
@@ -1470,6 +1486,23 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         """在客户端初始化阶段加载 SDK 资源，避免首次请求在事件循环中同步导入。"""
         # SDK 将这些资源定义为 cached_property；这里只构造资源，不发起请求。
         _ = self.client.chat.completions, self.client.embeddings, self.client.audio.transcriptions, self.client.responses
+
+    def _apply_api_key_rotation(self, overrides: OpenAICompatibleRequestOverrides) -> None:
+        """供应商配置多个 API Key 时，为本次请求轮换鉴权密钥。
+
+        单密钥或 none 鉴权不做任何覆盖；bearer/header 写入请求头，
+        query 写入查询参数，落点与 build_openai_compatible_client_config 一致。
+        """
+        key = pick_rotated_api_key(self.api_provider)
+        if key is None:
+            return
+        if self._rotation_query_name is not None:
+            overrides.extra_query[self._rotation_query_name] = key
+        elif self._rotation_header_name is not None:
+            overrides.extra_headers[self._rotation_header_name] = _build_auth_header_value(
+                prefix=self._rotation_header_prefix,
+                api_key=key,
+            )
 
     def _build_request_headers(self, extra_headers: Dict[str, str]) -> Dict[str, str | Omit] | None:
         """构造单次请求的附加请求头。
@@ -1586,6 +1619,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 request.extra_params,
                 reserved_body_keys=CHAT_COMPLETIONS_RESERVED_EXTRA_BODY_KEYS,
             )
+            self._apply_api_key_rotation(request_overrides)
 
             temperature_argument = (
                 omit if "temperature" in request_overrides.extra_body else _coerce_openai_argument(request.temperature)
@@ -1834,6 +1868,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         if image_input is None:
             raise ValueError("图片嵌入请求模板缺少 input")
         request_overrides = split_openai_request_overrides(extra_params)
+        self._apply_api_key_rotation(request_overrides)
         provider_request = {
             "base_url": self.api_provider.base_url,
             "endpoint": "/embeddings",
@@ -1999,6 +2034,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
 
         try:
             request_overrides = split_openai_request_overrides(extra_params)
+            self._apply_api_key_rotation(request_overrides)
             snapshot_provider_request["request_kwargs"] = {
                 "extra_body": request_overrides.extra_body or None,
                 "extra_headers": request_overrides.extra_headers or None,
@@ -2111,6 +2147,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
 
         try:
             request_overrides = split_openai_request_overrides(extra_params)
+            self._apply_api_key_rotation(request_overrides)
             audio_file: FileTypes = ("audio.wav", io.BytesIO(base64.b64decode(audio_base64)))
             snapshot_provider_request["request_kwargs"] = {
                 "audio_base64": audio_base64,

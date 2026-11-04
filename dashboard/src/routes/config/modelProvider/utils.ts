@@ -61,7 +61,8 @@ export const validateProvider = (
   if (!provider.base_url?.trim()) {
     errors.base_url = '请输入基础 URL'
   }
-  if (!provider.api_key?.trim()) {
+  // 主 Key 为空时，附加密钥池里有可用 Key 也视为已配置
+  if (!provider.api_key?.trim() && !(provider.api_keys ?? []).some((key) => key.trim())) {
     errors.api_key = '请输入 API Key'
   }
 

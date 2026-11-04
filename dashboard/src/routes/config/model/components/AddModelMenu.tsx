@@ -8,7 +8,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 
-export type ModelCreationType = 'llm' | 'embedding'
+export type ModelCreationType = 'llm' | 'embedding' | 'bulk'
 
 interface AddModelMenuProps {
   onAdd: (type: ModelCreationType) => void
@@ -28,6 +28,8 @@ export function AddModelMenu({ onAdd, className, dataTour }: AddModelMenuProps) 
       <DropdownMenuContent align="end">
         <DropdownMenuItem onSelect={() => onAdd('llm')}>添加 LLM 模型</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => onAdd('embedding')}>添加嵌入模型</DropdownMenuItem>
+        {/* 一键批量导入某个供应商的全部可用模型 */}
+        <DropdownMenuItem onSelect={() => onAdd('bulk')}>一键添加厂商全部模型</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   )

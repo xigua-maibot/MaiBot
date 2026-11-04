@@ -62,6 +62,15 @@ class APIProvider(ConfigBase):
     )
     """API密钥。对于不需要鉴权的兼容端点，可将 `auth_type` 设为 `none`。"""
 
+    api_keys: list[str] = Field(
+        default_factory=list,
+        repr=False,
+        json_schema_extra={
+            "x-widget": "custom",
+        },
+    )
+    """附加 API 密钥池。与 `api_key` 合并去重后，每次请求按轮询方式轮流使用，用于分摊额度与限流压力。"""
+
     client_type: str = Field(
         default="openai",
         json_schema_extra={
@@ -196,7 +205,12 @@ class APIProvider(ConfigBase):
         Raises:
             ValueError: 当配置项缺失或组合不合法时抛出。
         """
-        if self.auth_type != OpenAICompatibleAuthType.NONE and not self.api_key:
+        # 主密钥为空时，只要附加密钥池里还有可用密钥即视为已配置鉴权
+        if (
+            self.auth_type != OpenAICompatibleAuthType.NONE
+            and not self.api_key
+            and not any(key.strip() for key in self.api_keys)
+        ):
             raise ValueError(t("config.api_key_empty"))
         if not self.base_url and self.client_type != "gemini":  # TODO: 允许gemini使用base_url
             raise ValueError(t("config.api_base_url_empty"))
