@@ -47,6 +47,7 @@ from src.llm_models.model_client.base_client import (
 )
 from src.llm_models.generation_diagnostics import sanitize_diagnostic_url
 from src.llm_models.image_normalizer import normalize_context_images
+from src.llm_models.openai_compat import mark_current_api_key_rate_limited
 from src.llm_models.request_snapshot import (
     attach_request_snapshot,
     format_request_snapshot_log_info,
@@ -1195,6 +1196,12 @@ class LLMOrchestrator:
                 )
 
                 if e.status_code == 429 or e.status_code >= 500:
+                    # 429 时将本次请求使用的 API Key 置入冷却，配额类错误冷却更久；
+                    # 5xx 属于服务端故障，与具体 Key 无关，不做冷却
+                    if e.status_code == 429:
+                        mark_current_api_key_rate_limited(
+                            api_provider, error_text=f"{e}{original_error_info}"
+                        )
                     retry_remain -= 1
                     if retry_remain <= 0:
                         logger.error(

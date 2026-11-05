@@ -1,9 +1,14 @@
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from ipaddress import ip_address
+from time import monotonic
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from src.common.logger import get_logger
 from src.config.model_configs import APIProvider, OpenAICompatibleAuthType
+
+logger = get_logger("llm_models")
 
 
 @dataclass(slots=True)
@@ -81,6 +86,21 @@ def _build_auth_header_value(prefix: str, api_key: str) -> str:
 # asyncio 单线程内读取-递增不会被打断，无需加锁。
 _api_key_rotation_counters: dict[str, int] = {}
 
+# Key 冷却熔断：收到 429 后将出错 Key 短暂摘出轮询池，到期自动恢复。
+# (供应商名, 密钥) -> 冷却截止时间（monotonic 时间戳）。
+_api_key_cooldowns: dict[tuple[str, str], float] = {}
+
+# 当前协程正在使用的轮询 Key。按 Task 隔离上下文，请求失败时可精确
+# 定位是哪个 Key 出错，避免并发下误标其他 Key。
+_current_request_key: ContextVar[str | None] = ContextVar("llm_current_api_key", default=None)
+
+# 普通频率限流的冷却时长；配额/余额类错误（quota）按更长时间冷却。
+_API_KEY_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+_API_KEY_QUOTA_COOLDOWN_SECONDS = 1800.0
+
+# 配额类错误的关键词（不区分大小写匹配）。
+_QUOTA_ERROR_KEYWORDS = ("quota", "insufficient", "arrears", "配额", "余额", "欠费")
+
 
 def get_provider_api_key_pool(api_provider: APIProvider) -> list[str]:
     """合并 `api_key` 与 `api_keys`，按顺序去重去空，得到可用密钥池。
@@ -99,23 +119,80 @@ def get_provider_api_key_pool(api_provider: APIProvider) -> list[str]:
     return pool
 
 
+def _mask_key(key: str) -> str:
+    """生成用于日志展示的密钥摘要，只保留末 6 位。"""
+    return f"...{key[-6:]}" if len(key) > 6 else "***"
+
+
+def _pick_available_keys(api_provider: APIProvider) -> list[str]:
+    """返回密钥池中未处于冷却期的 Key。"""
+    now = monotonic()
+    return [
+        key
+        for key in get_provider_api_key_pool(api_provider)
+        if _api_key_cooldowns.get((api_provider.name, key), 0.0) <= now
+    ]
+
+
 def pick_rotated_api_key(api_provider: APIProvider) -> str | None:
     """按轮询（Round-Robin）选取本次请求使用的 API Key。
+
+    处于冷却期的 Key 会被跳过；若密钥池内所有 Key 都在冷却中，
+    返回 None 表示不做请求级鉴权覆盖（请求沿用客户端默认密钥）。
 
     Args:
         api_provider: API 提供商配置。
 
     Returns:
-        str | None: 本次请求应使用的密钥；密钥池不足两个时返回 None，
-        表示无需在请求级别覆盖鉴权。
+        str | None: 本次请求应使用的密钥；密钥池不足两个或全部冷却中时返回 None。
     """
+    _current_request_key.set(None)
     pool = get_provider_api_key_pool(api_provider)
     if len(pool) <= 1:
         return None
+    candidates = _pick_available_keys(api_provider)
+    if not candidates:
+        logger.warning(
+            f"供应商 '{api_provider.name}' 的全部 {len(pool)} 个 API Key 均处于限流冷却期，本次请求沿用默认密钥"
+        )
+        return None
     counter = _api_key_rotation_counters.get(api_provider.name, -1)
-    counter = (counter + 1) % len(pool)
+    counter = (counter + 1) % len(candidates)
+    # 记录落点时使用过滤后的索引，保证冷却恢复后仍能均匀轮换
     _api_key_rotation_counters[api_provider.name] = counter
-    return pool[counter]
+    key = candidates[counter]
+    _current_request_key.set(key)
+    return key
+
+
+def mark_current_api_key_rate_limited(api_provider: APIProvider, *, error_text: str) -> None:
+    """将本次请求使用的 API Key 置入冷却期，冷却期内轮询不再选中它。
+
+    仅当本次请求确实通过轮换使用了某个 Key 时才生效；配额/余额类
+    错误的冷却时长长于普通频率限流。
+
+    Args:
+        api_provider: 出错的 API 提供商配置。
+        error_text: 错误消息文本，用于区分配额类与普通限流。
+    """
+    key = _current_request_key.get()
+    if not key:
+        return
+    lowered = (error_text or "").lower()
+    if any(keyword in lowered for keyword in _QUOTA_ERROR_KEYWORDS):
+        cooldown = _API_KEY_QUOTA_COOLDOWN_SECONDS
+        reason = "配额类限流"
+    else:
+        cooldown = _API_KEY_RATE_LIMIT_COOLDOWN_SECONDS
+        reason = "频率限流"
+    _api_key_cooldowns[(api_provider.name, key)] = max(
+        _api_key_cooldowns.get((api_provider.name, key), 0.0), monotonic() + cooldown
+    )
+    _current_request_key.set(None)
+    logger.warning(
+        f"供应商 '{api_provider.name}' 的 API Key {_mask_key(key)} 因{reason}进入冷却 {int(cooldown)} 秒，"
+        f"期间轮询将跳过该密钥"
+    )
 
 
 def build_openai_compatible_client_config(api_provider: APIProvider) -> OpenAICompatibleClientConfig:
